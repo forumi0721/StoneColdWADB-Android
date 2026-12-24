@@ -4,9 +4,16 @@ import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -39,6 +46,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.TimeUnit
@@ -90,8 +99,50 @@ internal fun operationMessage(requested: Boolean, actual: Boolean, error: String
         if (actual) "5555 포트가 열려 있습니다." else "5555 포트가 닫혀 있습니다."
     } else "요청한 상태가 적용되지 않았습니다. 기기의 adbd 설정을 확인하세요."
 
+internal fun usableIpv4Addresses(addresses: List<InetAddress>): List<String> = addresses
+    .filterIsInstance<Inet4Address>()
+    .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress || it.isMulticastAddress }
+    .mapNotNull { it.hostAddress }
+    .distinct()
+    .sorted()
+
 class AdbViewModel : ViewModel() {
     private var operationRunning = false
+    private val mutableWifiAddresses = MutableStateFlow<List<String>>(emptyList())
+    val wifiAddresses = mutableWifiAddresses.asStateFlow()
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    fun monitorWifi(context: Context) {
+        if (networkCallback != null) return
+        val manager = context.applicationContext.getSystemService(ConnectivityManager::class.java)
+        connectivityManager = manager
+        val linkPropertiesByNetwork = mutableMapOf<Network, LinkProperties>()
+        fun update() {
+            val addresses = linkPropertiesByNetwork.values
+                .flatMap { it.linkAddresses }
+                .map { it.address }
+            mutableWifiAddresses.value = usableIpv4Addresses(addresses)
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: Network) {
+                linkPropertiesByNetwork.remove(network)
+                update()
+            }
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                linkPropertiesByNetwork[network] = linkProperties
+                update()
+            }
+        }
+        networkCallback = callback
+        manager.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback)
+    }
+
+    override fun onCleared() {
+        networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
+        networkCallback = null
+        connectivityManager = null
+    }
     private val mutableState = MutableStateFlow(AdbState())
     val state = mutableState.asStateFlow()
     fun refresh(context: Context) { if (mutableState.value.busy && mutableState.value.message != "상태 확인 중") return; viewModelScope.launch {
@@ -123,6 +174,7 @@ class MainActivity : ComponentActivity() {
                 AppUpdateEffect()
                 val vm: AdbViewModel = viewModel()
                 val state by vm.state.collectAsStateWithLifecycle()
+                val wifiAddresses by vm.wifiAddresses.collectAsStateWithLifecycle()
                 val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                     if (granted) vm.toggle(this@MainActivity, true)
                 }
@@ -132,7 +184,10 @@ class MainActivity : ComponentActivity() {
                     owner.lifecycle.addObserver(observer)
                     onDispose { owner.lifecycle.removeObserver(observer) }
                 }
-                LaunchedEffect(Unit) { vm.refresh(this@MainActivity) }
+                LaunchedEffect(Unit) {
+                    vm.monitorWifi(this@MainActivity)
+                    vm.refresh(this@MainActivity)
+                }
                 Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
                     Column(Modifier.padding(padding).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("Wireless ADB", style = MaterialTheme.typography.headlineMedium)
@@ -146,6 +201,20 @@ class MainActivity : ComponentActivity() {
                             })
                         }
                         Text(state.message)
+                        Text("Wi-Fi IP 주소", style = MaterialTheme.typography.titleMedium)
+                        if (wifiAddresses.isEmpty()) {
+                            Text("Wi-Fi에 연결되어 있지 않거나 IPv4 주소가 없습니다.")
+                        } else {
+                            wifiAddresses.forEach { address ->
+                                val command = "adb connect $address:5555"
+                                Text(address)
+                                Text(command, style = MaterialTheme.typography.bodyMedium)
+                                OutlinedButton(onClick = {
+                                    val clipboard = getSystemService(ClipboardManager::class.java)
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("ADB 연결 명령", command))
+                                }) { Text("연결 명령 복사") }
+                            }
+                        }
                         if (!NotificationManagerCompat.from(this@MainActivity).areNotificationsEnabled()) {
                             Text("알림이 차단되어 있습니다. 설정에서 알림을 허용하세요.")
                             OutlinedButton(onClick = { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri())) }) { Text("앱 설정 열기") }

@@ -6,6 +6,7 @@
 - Android 13 이상에서는 알림 권한을 허용해야 알림이 표시됩니다.
 - 활성화는 `setprop service.adb.tcp.port 5555`, 비활성화는 `setprop service.adb.tcp.port -1` 후 adbd를 재시작합니다. ROM이나 ADB 설정에 따라 동작하지 않을 수 있습니다.
 - 표시되는 상태는 로컬 TCP 5555 연결 가능 여부입니다. 다른 프로세스가 해당 포트를 사용하면 ADB 상태와 다를 수 있으며, 앱을 열거나 새로고침할 때 갱신됩니다. Android 설정의 페어링 기반 무선 디버깅은 제어하지 않습니다.
+- 화면에서 현재 Wi-Fi IPv4 주소와 연결 명령을 확인하고 복사할 수 있습니다. Wi-Fi 연결 상태 및 주소 변경 시 자동으로 갱신됩니다. 네트워크 상태 확인에 `ACCESS_NETWORK_STATE`를 사용합니다.
 - 신뢰할 수 있는 네트워크에서 사용하고 사용 후 끄세요. 연결: `adb connect <기기 IP>:5555`.
 
 빌드: `./gradlew assembleDebug testDebugUnitTest lintDebug`. 템플릿의 업데이트 기능과 릴리스 구성을 유지합니다. ViewModel Compose 의존성은 화면 상태 관리에 사용합니다.
