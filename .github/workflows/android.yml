@@ -1,0 +1,226 @@
+name: Android CI and Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'docs/**'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      verify_release:
+        description: "Build and verify signed APKs without publishing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug:
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '27'
+      - uses: android-actions/setup-android@v4
+      - uses: gradle/actions/wrapper-validation@v6
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-disabled: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN != '' || vars.ANDROID_RELEASE_REPOSITORY != '' }}
+      - name: Build debug APK
+        id: debug-build
+        env:
+          ANDROID_RELEASE_READ_TOKEN: ${{ secrets.ANDROID_RELEASE_READ_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN }}
+          RELEASE_REPOSITORY: ${{ vars.ANDROID_RELEASE_REPOSITORY }}
+        shell: bash
+        run: |
+          if [[ -n "$PUBLISH_TOKEN" || -n "$RELEASE_REPOSITORY" ]]; then
+            echo "private=true" >> "$GITHUB_OUTPUT"
+            if [[ -n "$PUBLISH_TOKEN" ]]; then
+              : "${RELEASE_REPOSITORY:?Set the ANDROID_RELEASE_REPOSITORY Actions variable}"
+              : "${ANDROID_RELEASE_READ_TOKEN:?Set the ANDROID_RELEASE_READ_TOKEN Actions secret}"
+              export ANDROID_RELEASE_REPOSITORY="$RELEASE_REPOSITORY"
+            else
+              unset ANDROID_RELEASE_READ_TOKEN
+            fi
+          else
+            unset ANDROID_RELEASE_READ_TOKEN
+            echo "private=false" >> "$GITHUB_OUTPUT"
+          fi
+          unset PUBLISH_TOKEN
+          ./gradlew --no-daemon :app:assembleDebug :app:lintDebug :app:testDebugUnitTest
+      - uses: actions/upload-artifact@v7
+        if: steps.debug-build.outputs.private == 'false'
+        with:
+          name: ${{ github.event.repository.name }}-debug-${{ github.sha }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Verify public debug build
+        env:
+          ANDROID_RELEASE_READ_TOKEN: public-build-canary-do-not-include
+          ANDROID_RELEASE_REPOSITORY: example/private
+        shell: bash
+        run: |
+          ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest -PpublicBuild=true
+          python3 - <<'PYCODE'
+          import zipfile
+          with zipfile.ZipFile("app/build/outputs/apk/debug/app-debug.apk") as apk:
+              if apk.read("assets/public-build.txt") != b"public-build-without-updater-v1\n":
+                  raise SystemExit("Public build marker missing or invalid")
+              if any(b"public-build-canary-do-not-include" in apk.read(name) for name in apk.namelist() if not name.endswith("/")):
+                  raise SystemExit("Public build contains the read-token canary")
+          PYCODE
+
+  build-release:
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.verify_release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '27'
+      - uses: android-actions/setup-android@v4
+      - uses: gradle/actions/wrapper-validation@v6
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-disabled: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN != '' || vars.ANDROID_RELEASE_REPOSITORY != '' }}
+      - name: Validate release tag
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          if [[ "$EVENT_NAME" == 'workflow_dispatch' ]]; then RELEASE_TAG='v1.0.0'; fi
+          if [[ ! "$RELEASE_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Expected a semantic version tag such as v1.2.3, got: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          echo "app_version=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+      - name: Decode release signing bundle
+        env:
+          ANDROID_SIGNING_BUNDLE_BASE64: ${{ secrets.ANDROID_SIGNING_BUNDLE_BASE64 }}
+        shell: bash
+        run: |
+          if [[ -z "$ANDROID_SIGNING_BUNDLE_BASE64" ]]; then
+            echo "Configure ANDROID_SIGNING_BUNDLE_BASE64 with the Base64 encoded ZIP containing release-keystore.jks and release-keystore.jks.pw." >&2
+            exit 1
+          fi
+          printf '%s' "$ANDROID_SIGNING_BUNDLE_BASE64" | base64 --decode > signing-bundle.zip
+          unzip -q signing-bundle.zip -d signing
+          test -s signing/release-keystore.jks
+          test -s signing/release-keystore.jks.pw
+          cp signing/release-keystore.jks app/release-keystore.jks
+          read_password_entry() {
+            local label="$1" exclude="${2:-}"
+            awk -F: -v label="$label" -v exclude="$exclude" '
+              tolower($1) ~ label && (exclude == "" || tolower($1) !~ exclude) {
+                value = substr($0, index($0, ":") + 1)
+                sub(/^[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                print value
+                exit
+              }
+            ' signing/release-keystore.jks.pw
+          }
+          KEY_STORE_PASSWORD="$(read_password_entry 'store.*pass|pass.*store')"
+          KEY_PASSWORD="$(read_password_entry 'key.*pass|pass.*key' 'store')"
+          KEY_ALIAS="$(read_password_entry alias)"
+          if [[ -z "$KEY_STORE_PASSWORD" || -z "$KEY_PASSWORD" || -z "$KEY_ALIAS" ]]; then
+            echo "signing/release-keystore.jks.pw must contain labeled Store password, Key password, and Key alias lines." >&2
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "$KEY_STORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS"
+          {
+            echo "KEY_STORE_PASSWORD=$KEY_STORE_PASSWORD"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+          } >> "$GITHUB_ENV"
+      - name: Build signed release APK
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+          ANDROID_RELEASE_READ_TOKEN: ${{ secrets.ANDROID_RELEASE_READ_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN }}
+          RELEASE_REPOSITORY: ${{ vars.ANDROID_RELEASE_REPOSITORY }}
+        shell: bash
+        run: |
+          : "${PUBLISH_TOKEN:?Set the ANDROID_RELEASE_PUBLISH_TOKEN Actions secret}"
+          : "${RELEASE_REPOSITORY:?Set the ANDROID_RELEASE_REPOSITORY Actions variable}"
+          : "${ANDROID_RELEASE_READ_TOKEN:?Set the ANDROID_RELEASE_READ_TOKEN Actions secret}"
+          export ANDROID_RELEASE_REPOSITORY="$RELEASE_REPOSITORY"
+          unset PUBLISH_TOKEN
+          ./gradlew --no-daemon :app:assembleRelease -PappVersion="$APP_VERSION"
+      - name: Prepare private release asset
+        env:
+          APP_NAME: ${{ github.event.repository.name }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+        run: |
+          mkdir -p dist/private dist/public
+          cp app/build/outputs/apk/release/app-release.apk "dist/private/${APP_NAME}-${RELEASE_TAG}.apk"
+      - name: Build public release without updater or private token
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+          APP_NAME: ${{ github.event.repository.name }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          READ_TOKEN: ${{ secrets.ANDROID_RELEASE_READ_TOKEN }}
+        shell: bash
+        run: |
+          unset ANDROID_RELEASE_READ_TOKEN ANDROID_RELEASE_REPOSITORY
+          ./gradlew --no-daemon :app:assembleRelease -PappVersion="$APP_VERSION" -PpublicBuild=true
+          cp app/build/outputs/apk/release/app-release.apk "dist/public/${APP_NAME}-${RELEASE_TAG}.apk"
+          python3 - "dist/public/${APP_NAME}-${RELEASE_TAG}.apk" <<'PYCODE'
+          import os, sys, zipfile
+          token = os.environ.get("READ_TOKEN", "").encode()
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              if apk.read("assets/public-build.txt") != b"public-build-without-updater-v1\n":
+                  raise SystemExit("Public build marker missing or invalid")
+              if token and any(token in apk.read(name) for name in apk.namelist() if not name.endswith("/")):
+                  raise SystemExit("Public APK contains the private release read token")
+          PYCODE
+          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+          test -n "$apksigner"
+          public_cert=$("$apksigner" verify --print-certs "dist/public/${APP_NAME}-${RELEASE_TAG}.apk" | awk -F ': ' '/certificate SHA-256 digest/ {print $NF}' | sort -u)
+          private_cert=$("$apksigner" verify --print-certs "dist/private/${APP_NAME}-${RELEASE_TAG}.apk" | awk -F ': ' '/certificate SHA-256 digest/ {print $NF}' | sort -u)
+          test -n "$public_cert" && test "$public_cert" = "$private_cert"
+      - name: Publish private APK to distribution repository
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v3
+        with:
+          repository: ${{ vars.ANDROID_RELEASE_REPOSITORY }}
+          token: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN }}
+          tag_name: ${{ github.event.repository.name }}/${{ github.ref_name }}
+          name: ${{ github.event.repository.name }} ${{ github.ref_name }}
+          files: dist/private/*.apk
+          fail_on_unmatched_files: true
+      - name: Publish public APK to source repository
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ github.token }}
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          body: "공개 APK에는 자동 업데이트 기능이 없습니다."
+          files: dist/public/*.apk
+          fail_on_unmatched_files: true
