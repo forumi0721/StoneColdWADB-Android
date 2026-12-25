@@ -2,13 +2,7 @@ name: Android CI and Release
 
 on:
   push:
-    branches: [main, master]
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
-    paths-ignore:
-      - 'README.md'
-      - 'LICENSE'
-      - 'docs/**'
-  pull_request:
   workflow_dispatch:
     inputs:
       verify_release:
@@ -25,7 +19,7 @@ concurrency:
 
 jobs:
   build-debug:
-    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'workflow_dispatch' && !inputs.verify_release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -96,6 +90,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          fetch-depth: 0
       - uses: actions/setup-java@v6
         with:
           distribution: zulu
@@ -204,6 +199,11 @@ jobs:
           public_cert=$("$apksigner" verify --print-certs "dist/public/${APP_NAME}-${RELEASE_TAG}.apk" | awk -F ': ' '/certificate SHA-256 digest/ {print $NF}' | sort -u)
           private_cert=$("$apksigner" verify --print-certs "dist/private/${APP_NAME}-${RELEASE_TAG}.apk" | awk -F ': ' '/certificate SHA-256 digest/ {print $NF}' | sort -u)
           test -n "$public_cert" && test "$public_cert" = "$private_cert"
+      - name: Generate release notes from source history
+        if: github.event_name == 'push'
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+        run: python3 .github/scripts/release-notes.py
       - name: Publish private APK to distribution repository
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v3
@@ -212,6 +212,7 @@ jobs:
           token: ${{ secrets.ANDROID_RELEASE_PUBLISH_TOKEN }}
           tag_name: ${{ github.event.repository.name }}/${{ github.ref_name }}
           name: ${{ github.event.repository.name }} ${{ github.ref_name }}
+          body_path: dist/release-notes.md
           files: dist/private/*.apk
           fail_on_unmatched_files: true
       - name: Publish public APK to source repository
@@ -220,7 +221,6 @@ jobs:
         with:
           token: ${{ github.token }}
           name: ${{ github.ref_name }}
-          generate_release_notes: true
-          body: "공개 APK에는 자동 업데이트 기능이 없습니다."
+          body_path: dist/public-release-notes.md
           files: dist/public/*.apk
           fail_on_unmatched_files: true
